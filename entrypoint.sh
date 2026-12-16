@@ -129,6 +129,74 @@ for _var in "${!GH_TOKEN_@}"; do [ -n "$_var" ] && unset "$_var"; done
 unset GH_TOKEN GH_OWNER_MAP _var _acct _val gh_wrote_any 2>/dev/null || true
 
 # -----------------------------------------------------------------------------
+# Cloudflare auth — multiple accounts, same isolation model as GitHub above
+#
+# Declare one API token per Cloudflare account in .env:
+#   CLOUDFLARE_API_TOKEN_<ACCOUNT>    (ACCOUNT = any label, uppercased, with
+#                                      every non-alphanumeric turned into `_`)
+#   CLOUDFLARE_ACCOUNT_ID_<ACCOUNT>   (optional; exported alongside the token)
+# e.g. CLOUDFLARE_API_TOKEN_ERIKCAINEOLSON, CLOUDFLARE_API_TOKEN_EFFINA.
+#
+# At boot each value is written to a private 0600 file under $CF_TOKENS_DIR and
+# every CLOUDFLARE_API_TOKEN* / CLOUDFLARE_ACCOUNT_ID* variable is unset, so no
+# token is inherited by Claude Code. Use `cf-for <account> <command...>` to run
+# one command with that account's credentials, e.g.
+#   cf-for erikcaineolson wrangler whoami
+#   cf-for erikcaineolson sh -c 'curl -s -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" ...'
+# Same caveat as GitHub: scope each token service-side (zone-limited, least
+# privilege) — the agent can still read the files it is handed.
+# -----------------------------------------------------------------------------
+export CF_TOKENS_DIR="${CF_TOKENS_DIR:-$HOME/.config/cf-tokens}"
+mkdir -p "$CF_TOKENS_DIR"
+chmod 700 "$CF_TOKENS_DIR"
+rm -f "$CF_TOKENS_DIR"/* 2>/dev/null || true
+
+cf_wrote_any=0
+for _var in "${!CLOUDFLARE_API_TOKEN_@}"; do
+  [ -n "$_var" ] || continue
+  _acct="${_var#CLOUDFLARE_API_TOKEN_}"
+  _val="${!_var}"
+  [ -n "$_val" ] || continue
+  printf '%s' "$_val" > "$CF_TOKENS_DIR/$_acct.token"
+  chmod 600 "$CF_TOKENS_DIR/$_acct.token"
+  _idvar="CLOUDFLARE_ACCOUNT_ID_$_acct"
+  if [ -n "${!_idvar:-}" ]; then
+    printf '%s' "${!_idvar}" > "$CF_TOKENS_DIR/$_acct.account"
+    chmod 600 "$CF_TOKENS_DIR/$_acct.account"
+  fi
+  cf_wrote_any=1
+done
+
+if [ "$cf_wrote_any" = 1 ]; then
+  # cf-for <account> <command...> — run one command as that Cloudflare account.
+  cat > "$LOCAL_BIN/cf-for" <<'CFFOR'
+#!/usr/bin/env bash
+set -euo pipefail
+dir="${CF_TOKENS_DIR:-$HOME/.config/cf-tokens}"
+if [ "${1:-}" = --list ]; then
+  for f in "$dir"/*.token; do [ -e "$f" ] && basename "$f" .token; done
+  exit 0
+fi
+[ $# -ge 2 ] || { echo "usage: cf-for <account> <command...>   (cf-for --list)" >&2; exit 2; }
+acct="$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | sed 's/[^A-Z0-9]/_/g')"; shift
+[ -r "$dir/$acct.token" ] || { echo "cf-for: no token for account '$acct' (see cf-for --list)" >&2; exit 1; }
+export CLOUDFLARE_API_TOKEN="$(cat "$dir/$acct.token")"
+export CF_API_TOKEN="$CLOUDFLARE_API_TOKEN"
+if [ -r "$dir/$acct.account" ]; then
+  export CLOUDFLARE_ACCOUNT_ID="$(cat "$dir/$acct.account")"
+  export CF_ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID"
+fi
+exec "$@"
+CFFOR
+  chmod +x "$LOCAL_BIN/cf-for"
+  echo "[entrypoint] Cloudflare: wrote per-account token files to ${CF_TOKENS_DIR}; use 'cf-for <account> <command...>'. Tokens scrubbed from the environment."
+fi
+
+# Scrub every Cloudflare credential from this shell so none is inherited.
+for _var in "${!CLOUDFLARE_API_TOKEN@}" "${!CLOUDFLARE_ACCOUNT_ID@}" "${!CF_API_TOKEN@}"; do [ -n "$_var" ] && unset "$_var"; done
+unset _var _acct _val _idvar cf_wrote_any 2>/dev/null || true
+
+# -----------------------------------------------------------------------------
 # Agent CLI access for Claude Code (Codex, Gemini)
 #
 # Neither CLI is registered as an MCP server: under the supervisor model Fable
