@@ -1,12 +1,100 @@
 #!/usr/bin/env bash
 set -e
 
+# -----------------------------------------------------------------------------
+# Load .env from the `dotenv` Docker secret — NOT from the container config
+#
+# compose mounts ./.env at /run/secrets/dotenv instead of using `env_file`, so
+# no key appears in `docker inspect` (or to anything reading container config
+# through the docker-proxy). It is parsed here as plain KEY=VALUE data — never
+# `source`d, so nothing in it executes — into UNEXPORTED shell variables that
+# only this script sees. The sections below turn the ones it understands into
+# private files (GitHub, Cloudflare, Gemini) and everything is unset before
+# the CMD runs. A key already set in the container environment wins.
+# -----------------------------------------------------------------------------
+DOTENV_SECRET="${DOTENV_SECRET:-/run/secrets/dotenv}"
+if [ -r "$DOTENV_SECRET" ]; then
+  _dotenv_keys=()
+  declare -A _from_dotenv=()
+  while IFS= read -r _line || [ -n "$_line" ]; do
+    _line="${_line%$'\r'}"
+    _line="${_line#"${_line%%[![:space:]]*}"}"
+    case "$_line" in ''|'#'*) continue ;; esac
+    _line="${_line#export }"
+    _key="${_line%%=*}"
+    _key="${_key%"${_key##*[![:space:]]}"}"
+    [ "$_key" != "$_line" ] || continue
+    [[ "$_key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    # Keys set in the container environment win; later .env lines win over
+    # earlier ones (same as compose).
+    [ -z "${!_key+x}" ] || [ -n "${_from_dotenv[$_key]:-}" ] || continue
+    _val="${_line#*=}"
+    _val="${_val#"${_val%%[![:space:]]*}"}"
+    if [[ "$_val" == \"*\" && ${#_val} -ge 2 ]] || [[ "$_val" == \'*\' && ${#_val} -ge 2 ]]; then
+      _val="${_val:1:${#_val}-2}"
+    else
+      _val="${_val%%[[:space:]]#*}"
+      _val="${_val%"${_val##*[![:space:]]}"}"
+    fi
+    printf -v "$_key" '%s' "$_val"
+    [ -n "${_from_dotenv[$_key]:-}" ] || _dotenv_keys+=("$_key")
+    _from_dotenv[$_key]=1
+  done < "$DOTENV_SECRET"
+  echo "[entrypoint] Loaded ${#_dotenv_keys[@]} settings from the dotenv secret (not exported)"
+elif [ -e "$DOTENV_SECRET" ]; then
+  echo "[entrypoint] WARNING: ${DOTENV_SECRET} exists but is not readable by $(id -un) (uid $(id -u))."
+  echo "[entrypoint]          On a Linux host, make .env readable by uid 1000 (e.g. chmod 640 .env and chgrp 1000 .env)."
+fi
+unset _line _key _val
+
+# Claude Code authenticates with your Claude subscription (`claude` → /login,
+# stored on the claude-config volume). An Anthropic API key would silently take
+# precedence over it and bill the API instead, so it is never passed through.
+# Codex likewise uses its ChatGPT login (`codex login`), not OPENAI_API_KEY.
+for _var in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN OPENAI_API_KEY; do
+  if [ -n "${!_var:-}" ]; then
+    echo "[entrypoint] Ignoring ${_var} from .env — Claude Code uses your subscription login, Codex its ChatGPT login."
+  fi
+  unset "$_var"
+done
+
 # Configure git if GIT_USER_NAME and GIT_USER_EMAIL are set
 if [ -n "$GIT_USER_NAME" ]; then
   git config --global user.name "$GIT_USER_NAME"
 fi
 if [ -n "$GIT_USER_EMAIL" ]; then
   git config --global user.email "$GIT_USER_EMAIL"
+fi
+
+# -----------------------------------------------------------------------------
+# Persist Claude Code's global state (.claude.json) across rebuilds
+#
+# The image sets CLAUDE_CONFIG_DIR=~/.claude, so Claude Code keeps .claude.json
+# (user-scope MCP servers, per-project settings, onboarding state) on the
+# claude-config volume instead of the throwaway container filesystem. Nothing is
+# written to the repo.
+#
+# One-time seed when the volume has no .claude.json yet, first match wins:
+#   1. ~/.claude.json — this container was started by an older image,
+#   2. the newest ~/.claude/backups/.claude.json.backup.* — Claude Code writes
+#      these to the volume, so MCP servers registered under an older image
+#      survive the first rebuild onto this one.
+# An existing volume copy is never overwritten.
+# -----------------------------------------------------------------------------
+CLAUDE_STATE_FILE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.claude.json"
+if [ ! -s "$CLAUDE_STATE_FILE" ]; then
+  _seed=""
+  if [ -s "$HOME/.claude.json" ] && [ "$HOME/.claude.json" != "$CLAUDE_STATE_FILE" ]; then
+    _seed="$HOME/.claude.json"
+  else
+    _seed="$(ls -t "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/backups/.claude.json.backup.* 2>/dev/null | head -n 1 || true)"
+  fi
+  if [ -n "$_seed" ] && jq -e . "$_seed" >/dev/null 2>&1; then
+    cp "$_seed" "$CLAUDE_STATE_FILE"
+    chmod 600 "$CLAUDE_STATE_FILE"
+    echo "[entrypoint] Seeded ${CLAUDE_STATE_FILE} from ${_seed} (MCP servers and settings carried over)"
+  fi
+  unset _seed
 fi
 
 # -----------------------------------------------------------------------------
@@ -129,6 +217,110 @@ for _var in "${!GH_TOKEN_@}"; do [ -n "$_var" ] && unset "$_var"; done
 unset GH_TOKEN GH_OWNER_MAP _var _acct _val gh_wrote_any 2>/dev/null || true
 
 # -----------------------------------------------------------------------------
+# Cloudflare auth — multiple accounts, same isolation model as GitHub above
+#
+# Declare one API token per Cloudflare account in .env:
+#   CLOUDFLARE_API_TOKEN_<ACCOUNT>    (ACCOUNT = any label, uppercased, with
+#                                      every non-alphanumeric turned into `_`)
+#   CLOUDFLARE_ACCOUNT_ID_<ACCOUNT>   (optional; exported alongside the token)
+# e.g. CLOUDFLARE_API_TOKEN_ERIKCAINEOLSON, CLOUDFLARE_API_TOKEN_EFFINA.
+#
+# At boot each value is written to a private 0600 file under $CF_TOKENS_DIR and
+# every CLOUDFLARE_API_TOKEN* / CLOUDFLARE_ACCOUNT_ID* variable is unset, so no
+# token is inherited by Claude Code. Use `cf-for <account> <command...>` to run
+# one command with that account's credentials, e.g.
+#   cf-for erikcaineolson wrangler whoami
+#   cf-for erikcaineolson sh -c 'curl -s -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" ...'
+# Same caveat as GitHub: scope each token service-side (zone-limited, least
+# privilege) — the agent can still read the files it is handed.
+# -----------------------------------------------------------------------------
+export CF_TOKENS_DIR="${CF_TOKENS_DIR:-$HOME/.config/cf-tokens}"
+mkdir -p "$CF_TOKENS_DIR"
+chmod 700 "$CF_TOKENS_DIR"
+rm -f "$CF_TOKENS_DIR"/* 2>/dev/null || true
+
+cf_wrote_any=0
+for _var in "${!CLOUDFLARE_API_TOKEN_@}"; do
+  [ -n "$_var" ] || continue
+  _acct="${_var#CLOUDFLARE_API_TOKEN_}"
+  _val="${!_var}"
+  [ -n "$_val" ] || continue
+  printf '%s' "$_val" > "$CF_TOKENS_DIR/$_acct.token"
+  chmod 600 "$CF_TOKENS_DIR/$_acct.token"
+  _idvar="CLOUDFLARE_ACCOUNT_ID_$_acct"
+  if [ -n "${!_idvar:-}" ]; then
+    printf '%s' "${!_idvar}" > "$CF_TOKENS_DIR/$_acct.account"
+    chmod 600 "$CF_TOKENS_DIR/$_acct.account"
+  fi
+  cf_wrote_any=1
+done
+
+if [ "$cf_wrote_any" = 1 ]; then
+  # cf-for <account> <command...> — run one command as that Cloudflare account.
+  cat > "$LOCAL_BIN/cf-for" <<'CFFOR'
+#!/usr/bin/env bash
+set -euo pipefail
+dir="${CF_TOKENS_DIR:-$HOME/.config/cf-tokens}"
+if [ "${1:-}" = --list ]; then
+  for f in "$dir"/*.token; do [ -e "$f" ] && basename "$f" .token; done
+  exit 0
+fi
+[ $# -ge 2 ] || { echo "usage: cf-for <account> <command...>   (cf-for --list)" >&2; exit 2; }
+acct="$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | sed 's/[^A-Z0-9]/_/g')"; shift
+[ -r "$dir/$acct.token" ] || { echo "cf-for: no token for account '$acct' (see cf-for --list)" >&2; exit 1; }
+export CLOUDFLARE_API_TOKEN="$(cat "$dir/$acct.token")"
+export CF_API_TOKEN="$CLOUDFLARE_API_TOKEN"
+if [ -r "$dir/$acct.account" ]; then
+  export CLOUDFLARE_ACCOUNT_ID="$(cat "$dir/$acct.account")"
+  export CF_ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID"
+fi
+exec "$@"
+CFFOR
+  chmod +x "$LOCAL_BIN/cf-for"
+  echo "[entrypoint] Cloudflare: wrote per-account token files to ${CF_TOKENS_DIR}; use 'cf-for <account> <command...>'. Tokens scrubbed from the environment."
+fi
+
+# Scrub every Cloudflare credential from this shell so none is inherited.
+for _var in "${!CLOUDFLARE_API_TOKEN@}" "${!CLOUDFLARE_ACCOUNT_ID@}" "${!CF_API_TOKEN@}"; do [ -n "$_var" ] && unset "$_var"; done
+unset _var _acct _val _idvar cf_wrote_any 2>/dev/null || true
+
+# -----------------------------------------------------------------------------
+# Gemini API key — a private file plus a `gemini` wrapper
+#
+# .env no longer reaches the container environment, so `docker compose exec`
+# shells would not see GEMINI_API_KEY. The key goes to a 0600 file (container
+# filesystem, not a volume) and ~/.local/bin/gemini — ahead of the npm bin on
+# PATH — loads it for each invocation, so `gemini -p ...` works everywhere.
+# -----------------------------------------------------------------------------
+export AGENT_KEYS_DIR="${AGENT_KEYS_DIR:-$HOME/.config/agent-keys}"
+mkdir -p "$AGENT_KEYS_DIR"
+chmod 700 "$AGENT_KEYS_DIR"
+rm -f "$AGENT_KEYS_DIR"/* 2>/dev/null || true
+if [ -n "${GEMINI_API_KEY:-}" ]; then
+  printf '%s' "$GEMINI_API_KEY" > "$AGENT_KEYS_DIR/gemini"
+  chmod 600 "$AGENT_KEYS_DIR/gemini"
+fi
+cat > "$LOCAL_BIN/gemini" <<'GEMINI'
+#!/usr/bin/env bash
+key_file="${AGENT_KEYS_DIR:-$HOME/.config/agent-keys}/gemini"
+if [ -z "${GEMINI_API_KEY:-}" ] && [ -r "$key_file" ]; then
+  GEMINI_API_KEY="$(cat "$key_file")"
+  export GEMINI_API_KEY
+fi
+exec /usr/local/share/npm-global/bin/gemini "$@"
+GEMINI
+chmod +x "$LOCAL_BIN/gemini"
+unset GEMINI_API_KEY
+
+# `docker-host <args...>` — one docker command against the HOST daemon through
+# the filtering docker-proxy sidecar, while plain `docker` stays on dind.
+cat > "$LOCAL_BIN/docker-host" <<'DOCKERHOST'
+#!/usr/bin/env bash
+DOCKER_HOST="${DOCKER_PROXY_HOST:-tcp://docker-proxy:2375}" exec docker "$@"
+DOCKERHOST
+chmod +x "$LOCAL_BIN/docker-host"
+
+# -----------------------------------------------------------------------------
 # Agent CLI access for Claude Code (Codex, Gemini)
 #
 # Neither CLI is registered as an MCP server: under the supervisor model Fable
@@ -174,7 +366,7 @@ else
   echo "[entrypoint] WARNING: ${SETTINGS_JSON} is not valid JSON — skipped agent CLI permission merge"
 fi
 
-# Drop the PAL MCP registration earlier images wrote into ~/.claude.json —
+# Drop the PAL MCP registration earlier images wrote into .claude.json —
 # PAL was removed (upstream is dormant and broken against the current MCP SDK).
 claude mcp remove pal --scope user >/dev/null 2>&1 || true
 
@@ -291,5 +483,9 @@ Host *
     IdentitiesOnly yes
 EOF
 chmod 600 "$HOME/.ssh/config"
+
+# Drop every value loaded from the dotenv secret so none reaches the CMD.
+for _var in "${_dotenv_keys[@]}"; do unset "$_var"; done
+unset _var _dotenv_keys _from_dotenv
 
 exec "$@"

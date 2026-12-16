@@ -50,11 +50,12 @@ services:
       HTTPS_PROXY: http://egress-proxy:3128
       http_proxy: http://egress-proxy:3128
       https_proxy: http://egress-proxy:3128
-      NO_PROXY: localhost,127.0.0.1,::1,egress-proxy,dind,dev-mariadb,dev-mariadb-init,dev-redis
-      no_proxy: localhost,127.0.0.1,::1,egress-proxy,dind,dev-mariadb,dev-mariadb-init,dev-redis
+      NO_PROXY: localhost,127.0.0.1,::1,egress-proxy,dind,docker-proxy,dev-mariadb,dev-mariadb-init,dev-redis
+      no_proxy: localhost,127.0.0.1,::1,egress-proxy,dind,docker-proxy,dev-mariadb,dev-mariadb-init,dev-redis
 
   egress-proxy:
-    image: ubuntu/squid:latest   # pin a tag (e.g. ubuntu/squid:6.10-24.04_beta) for reproducibility
+    # No Docker Hardened squid image exists; pinned upstream instead.
+    image: ${SQUID_IMAGE:-ubuntu/squid:7.2-26.04}
     container_name: egress-proxy
     restart: unless-stopped
     networks:

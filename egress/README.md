@@ -69,7 +69,7 @@ $A up -d egress-proxy
 ```
 
 The built-in allowlist in `squid.conf` already covers the Anthropic / OpenAI /
-Google APIs, GitHub, and the common npm / PyPI / Composer / Go / Debian
+Google APIs, GitHub, Cloudflare (`.cloudflare.com`), and the common npm / PyPI / Composer / Go / Debian
 registries. Add only what your workflow actually needs.
 
 ## Outbound SSH (optional)
