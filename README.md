@@ -17,7 +17,7 @@ Everything else is optional:
 |-----|-----------|----------|-----------------|
 | `GEMINI_API_KEY` | Optional | Gemini CLI (second-opinion reviews) | [aistudio.google.com](https://aistudio.google.com/apikey) |
 | `GH_TOKEN_<OWNER>` | Optional | GitHub auth, one token per account (see below) | [Fine-grained PATs](https://github.com/settings/personal-access-tokens) |
-| `CLOUDFLARE_API_TOKEN_<ACCOUNT>` | Optional | Cloudflare API (DNS/zones/Workers), one token per account | [API tokens](https://dash.cloudflare.com/profile/api-tokens) |
+| `CLOUDFLARE_API_TOKEN_<ACCOUNT>` | Optional | Cloudflare API (DNS by default), one token per account | [CLOUDFLARE.md](CLOUDFLARE.md) |
 
 Codex needs no API key: it signs in once with your ChatGPT account (`codex login`), persisted in the `codex-auth` volume.
 
@@ -142,28 +142,18 @@ docker compose exec claude gh repo list
 ### Using Cloudflare
 
 Cloudflare tokens follow the same per-account pattern as GitHub: declare
-`CLOUDFLARE_API_TOKEN_<ACCOUNT>` (any label, uppercased, non-alphanumerics → `_`)
-and optionally `CLOUDFLARE_ACCOUNT_ID_<ACCOUNT>` in `.env`. At boot each token
-is written to a private `0600` file and scrubbed from the environment; run a
-command as one account with `cf-for`, which exports `CLOUDFLARE_API_TOKEN` /
-`CF_API_TOKEN` (and the account ID, if set) for that command only:
-
-```dotenv
-# .env
-CLOUDFLARE_API_TOKEN_EFFINA=...
-CLOUDFLARE_ACCOUNT_ID_EFFINA=...
-```
+`CLOUDFLARE_API_TOKEN_<ACCOUNT>` and `CLOUDFLARE_ACCOUNT_ID_<ACCOUNT>` in `.env`,
+then run commands as one account with `cf-for`:
 
 ```bash
 cf-for --list                                  # accounts with a token
 cf-for effina npx wrangler whoami
-cf-for effina sh -c 'curl -s -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
-  https://api.cloudflare.com/client/v4/user/tokens/verify'
 ```
 
-Use **custom API tokens** limited to specific zones with the least permission
-(e.g. `Zone:DNS:Edit`), never the Global API Key — the agent can read any token
-it can use. `.cloudflare.com` is in the [egress allowlist](egress/README.md).
+**Before creating a token, read [CLOUDFLARE.md](CLOUDFLARE.md)** — it covers
+the recommended permission policy (`Zone:DNS:Edit` + `Zone:Zone:Read`, limited to
+specific zones, with an expiry), optional add-ons, what never to grant, and how
+to verify account (`cfat_`) vs user (`cfut_`) tokens.
 
 ### OpenAI Codex (subordinate coding agent)
 

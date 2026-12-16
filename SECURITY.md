@@ -41,6 +41,15 @@ the minimum.
 - **Revoke, don't just rotate, on suspicion.** Delete the PAT at GitHub; any copy
   anywhere dies instantly.
 
+### Cloudflare tokens
+
+- **Use custom Account API tokens (`cfat_`), never the Global API Key.**
+- **Baseline: `Zone:DNS:Edit` + `Zone:Zone:Read`, limited to specific zones**,
+  with a 30–90 day TTL. No Account or User permissions.
+- **Never grant** `API Tokens` edit (it can mint broader tokens), `Zone:Zone:Edit`,
+  Registrar, Billing, Members, or SSL/WAF/rules edit without a specific need.
+- Full policy, add-ons, and the reasoning: [CLOUDFLARE.md](CLOUDFLARE.md).
+
 ### Model logins and API keys
 
 Claude Code runs on your **Claude subscription** login and Codex on your
