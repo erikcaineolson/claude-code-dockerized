@@ -41,14 +41,17 @@ the minimum.
 - **Revoke, don't just rotate, on suspicion.** Delete the PAT at GitHub; any copy
   anywhere dies instantly.
 
-### Anthropic / OpenAI / Google API keys
+### Model logins and API keys
 
-These must be present as environment variables for the CLIs to work, so the
-agent can always read them. Contain them at the provider:
+Claude Code runs on your **Claude subscription** login and Codex on your
+**ChatGPT** login (OAuth credentials on the `claude-config` / `codex-auth`
+volumes); `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` in `.env` are ignored. The
+agent can read those credential files, so on suspicion **sign out / revoke the
+session** at claude.ai and chatgpt.com. The Gemini key is the only API key in
+play; the agent can read it too, so contain it at the provider:
 
-- **Per-key spend limits / budgets.** Anthropic and OpenAI both support
-  per-key usage limits — set a monthly cap so a leaked or runaway key can't bill
-  unbounded. This is the main blast-radius control for API keys.
+- **Per-key spend limits / budgets** — set a cap so a leaked or runaway key
+  can't bill unbounded. This is the main blast-radius control for API keys.
 - **A dedicated key per environment**, named so it's obvious in the dashboard
   (e.g. `claude-code-docker`). Never reuse a production-app key here.
 - **Rotate on a schedule** and after any suspected exposure; delete the old key.
@@ -77,6 +80,7 @@ agent can always read them. Contain them at the provider:
 | seccomp | custom profile in filter mode (~420 rules; **not** `unconfined`) |
 | Runs as | non-root `node` (uid 1000) |
 | Host Docker socket | **not** mounted (mounting it would be host root) |
+| Host Docker daemon | only via the opt-in `docker-proxy` sidecar; read-only by default (`POST=1` = host root) |
 | Docker-in-Docker | isolated rootless sidecar, off by default, host-unreachable |
 
 ### The user-namespace tradeoff (this branch)
@@ -101,9 +105,9 @@ Breaking *out* isn't required to reach what matters; it's already inside the box
   directly. **Mount read-only (`:ro`) anything the agent only needs to read**
   (the example override already does this for reference material). Mount only the
   trees a task needs.
-- **Secrets in the environment** are readable by every child process and via
-  `/proc/<pid>/environ`, and `environment:`/`env_file:` values also show up in
-  `docker inspect`. See §3–4 for how this repo narrows that.
+- **Secrets the agent can use, it can read.** Keeping them out of the
+  environment and `docker inspect` (§3–4) stops accidental leaks, not a
+  deliberate `cat` of the token files.
 - **Network egress is unrestricted.** A leaked secret still has to leave the box
   to be abused or exfiltrated. An egress allowlist is the main defense against
   the agent-as-exfil-vector case (see §5).
@@ -146,18 +150,22 @@ what §1 (scoping) and §5 (egress) are for.
 
 ---
 
-## 4. Narrowing API-key exposure (optional, staged)
+## 4. `.env` as a Docker secret (enabled)
 
-The model CLIs need their keys as env vars, so the keys stay readable by the
-agent regardless. The one concrete in-container win is keeping them out of
-`docker inspect` / `docker compose config` by sourcing them from Docker
-**secrets** (`/run/secrets/*`, tmpfs files) instead of `environment:`/`env_file:`,
-and exporting them in the entrypoint only for the processes that need them.
+`env_file:`/`environment:` values are stored in the container config, where
+`docker inspect`, `docker compose config`, and anything reading through the
+`docker-proxy` can see them. So `.env` is **not** passed that way: compose
+mounts it as the `dotenv` secret at `/run/secrets/dotenv` (read-only) in the
+`claude` container only, and `entrypoint.sh` parses it as data — never
+`source`d — into unexported shell variables. Known keys become private `0600`
+files (GitHub, Cloudflare, Gemini); everything is unset before the CMD runs, so
+no shell, `docker compose exec` session, or `/proc/<pid>/environ` carries a
+token. Helpers (`gh-for`, `cf-for`, the `gemini` wrapper, git's credential
+helper) read the files on demand.
 
-This is **staged, not enabled**, because a misconfiguration would stop the agent
-from starting and it can't be verified from inside the container. A commented
-scaffold is in `docker-compose.yml`. Until then, the effective control for API
-keys is the service-side scoping and spend caps in §1.
+What this does **not** do: the agent can still read `/run/secrets/dotenv` and
+the token files. The controls for that remain service-side scoping (§1) and
+egress (§5).
 
 ---
 
@@ -196,6 +204,12 @@ grep -E 'CapEff|NoNewPrivs|Seccomp:' /proc/self/status
 # Host Docker socket must be absent
 ls /var/run/docker.sock 2>&1    # -> No such file or directory
 
+# No .env value in the environment (and none in `docker inspect` on the host)
+env | grep -E '^GH_TOKEN(_[A-Z0-9_]+)?=|^CLOUDFLARE_|API_KEY='   # -> (no output)
+
+# If the docker-proxy profile is on, creating containers must be refused
+docker create alpine 2>&1 | tail -1   # -> 403 Forbidden (unless DOCKER_PROXY_POST=1)
+
 # GitHub tokens must NOT be in the environment after boot
 env | grep -i gh_token          # -> (no output)
 
@@ -227,7 +241,7 @@ python3 seccomp/gen-userns-profile.py --check
 The GitHub multi-account token handling (§3) is implemented and its routing
 logic unit-tested, but — like the seccomp profile — has **not** been exercised in
 a fully rebuilt container on a host (this container has no Docker access by
-design). The API-key secrets migration (§4) is
-documented and scaffolded (commented) but **not enabled**. The egress allowlist
+design). The `.env`-as-secret delivery (§4) is enabled; its parser is
+unit-tested but not yet exercised in a rebuilt container. The egress allowlist
 (§5) is fully scaffolded in `docker-compose.egress.yml` + `egress/` but is
 opt-in and **unverified on a host**. Verify §3 and tune/enable §5 on the host.

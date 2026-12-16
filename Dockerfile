@@ -1,4 +1,5 @@
-FROM node:24-slim
+ARG BASE_IMAGE=node:24-slim
+FROM ${BASE_IMAGE}
 
 ARG CLAUDE_CODE_VERSION=latest
 ARG CODEX_VERSION=latest
@@ -172,6 +173,12 @@ ENV DISABLE_AUTOUPDATER=1
 # Persist Codex auth/config on the claude-config volume (mounted at ~/.claude),
 # so `codex login` survives restarts and rebuilds just like the Claude Code login.
 ENV CODEX_HOME=/home/${USERNAME}/.claude/codex
+# Keep Claude Code's global state file (.claude.json — user-scope MCP servers,
+# per-project settings, onboarding) on the claude-config volume too. Unset, it
+# lives at ~/.claude.json on the container filesystem and is wiped by every
+# rebuild/recreate. Same directory as the default ~/.claude, so settings.json,
+# credentials, history, etc. don't move.
+ENV CLAUDE_CONFIG_DIR=/home/${USERNAME}/.claude
 
 # Bust the layer cache whenever a new Claude Code release is published, so
 # CLAUDE_CODE_VERSION=latest actually tracks latest on every rebuild instead of
