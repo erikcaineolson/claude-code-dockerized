@@ -458,7 +458,10 @@ User-scope servers are stored in `.claude.json` (an `mcpServers` key in
 `CLAUDE_CONFIG_DIR=/home/node/.claude`, so that file lives at
 `~/.claude/.claude.json` on the **`claude-config` volume** — your MCP servers,
 per-project settings, and onboarding state survive rebuilds and recreates, and
-never touch the repo.
+never touch the repo. `docker-compose.yml` sets the same variable, so a recreate
+on an older image doesn't silently fall back to the throwaway `~/.claude.json`;
+the entrypoint warns at boot if it's ever unset. Check with
+`docker compose exec claude sh -c 'echo $CLAUDE_CONFIG_DIR'`.
 
 Upgrading from an image without this: on first boot the entrypoint seeds the
 volume copy from the newest `~/.claude/backups/.claude.json.backup.*` (Claude

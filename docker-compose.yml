@@ -38,6 +38,11 @@ services:
       # profile — read the warning on that service first). With the selected
       # profile down, `docker ...` here just fails to connect.
       DOCKER_HOST: ${CLAUDE_DOCKER_HOST:-tcp://dind:2375}
+      # Keep .claude.json (user-scope MCP servers, per-project settings) on the
+      # claude-config volume. The image sets this too; repeating it here means
+      # a plain `up -d --force-recreate` on an image built before that change
+      # still persists MCP servers instead of silently dropping them.
+      CLAUDE_CONFIG_DIR: /home/node/.claude
     # .env is delivered as a Docker secret, NOT via `env_file`: env_file values
     # are baked into the container config, readable by `docker inspect` (and
     # through the docker-proxy). The secret is a read-only file at
