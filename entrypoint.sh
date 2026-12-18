@@ -81,6 +81,9 @@ fi
 #      survive the first rebuild onto this one.
 # An existing volume copy is never overwritten.
 # -----------------------------------------------------------------------------
+if [ -z "${CLAUDE_CONFIG_DIR:-}" ]; then
+  echo "[entrypoint] WARNING: CLAUDE_CONFIG_DIR is unset — .claude.json (user-scope MCP servers) is on the container filesystem and will be lost on the next recreate. Rebuild the image or set CLAUDE_CONFIG_DIR in docker-compose.yml." >&2
+fi
 CLAUDE_STATE_FILE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.claude.json"
 if [ ! -s "$CLAUDE_STATE_FILE" ]; then
   _seed=""
